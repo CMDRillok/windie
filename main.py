@@ -1,6 +1,8 @@
+import json
 import math
 import os
 import random
+import socket
 import sys
 import warnings
 
@@ -63,6 +65,21 @@ _RESIZE_MISMATCH_LIMIT = 30
 # Верхняя граница для снятия ограничений размера после ресайза.
 MAX_WINDOW_SIZE = 16384
 
+# Игрок создаётся в game_loop(); здесь нужен для сдвига объектов при ресайзе.
+player = None
+# Физические клавиши, которые сейчас зажаты (сканкоды, а не раскладка).
+pressed_scancodes = set()
+
+# Hyprland IPC: через него окно меняет размер вокруг центра, а не от
+# левого верхнего/правого нижнего угла. Если Hyprland недоступен,
+# используется обычный путь SDL.
+_HYPR_CHECKED = False
+_HYPR_SOCKET = None
+# Центр окна на экране, который нужно сохранять при изменении размера.
+_window_center = None
+# Последняя известная геометрия окна: (x, y, width, height).
+_last_geom = None
+
 
 def asset_path(*parts):
     """Путь к файлу в data/ независимо от текущей рабочей директории."""
@@ -76,6 +93,219 @@ def load_font(size, bold=False):
         if path:
             return pygame.font.Font(path, size)
     return pygame.font.Font(None, size)
+
+
+def _hyprland_socket_path():
+    """Путь к командному сокету Hyprland или None, если его нет."""
+    signature = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if not signature:
+        return None
+    runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
+    path = os.path.join(runtime_dir, 'hypr', signature, '.socket.sock')
+    return path if os.path.exists(path) else None
+
+
+def _hyprland_available():
+    """Проверяет Hyprland один раз и запоминает результат."""
+    global _HYPR_CHECKED, _HYPR_SOCKET
+    if not _HYPR_CHECKED:
+        _HYPR_CHECKED = True
+        _HYPR_SOCKET = _hyprland_socket_path()
+    return _HYPR_SOCKET is not None
+
+
+def _hyprland_command(command, timeout=0.5):
+    """Отправляет команду в Hyprland через unix-сокет."""
+    global _HYPR_SOCKET
+    if not _hyprland_available():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(_HYPR_SOCKET)
+            sock.sendall(command.encode('utf-8'))
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b''.join(chunks).decode('utf-8', 'replace')
+    except OSError:
+        # Hyprland перезапустился или сокет недоступен — дальше работаем
+        # обычным путём SDL.
+        _HYPR_SOCKET = None
+        return None
+
+
+def _hyprland_window_geometry():
+    """Геометрия окна windie по данным Hyprland: (x, y, w, h)."""
+    response = _hyprland_command('j/clients')
+    if not response:
+        return None
+    try:
+        clients = json.loads(response)
+    except (TypeError, ValueError):
+        return None
+    for client in clients:
+        if client.get('class') == 'windie' or client.get('title') == 'Windie':
+            at = client.get('at') or [0, 0]
+            size = client.get('size') or [0, 0]
+            if (len(at) >= 2 and len(size) >= 2
+                    and size[0] > 0 and size[1] > 0):
+                return (float(at[0]), float(at[1]),
+                        float(size[0]), float(size[1]))
+    return None
+
+
+def _get_window_geometry():
+    """Позиция и размер окна на экране, если их можно узнать."""
+    if _hyprland_available():
+        geometry = _hyprland_window_geometry()
+        if geometry is not None:
+            return geometry
+    # На X11 позиция окна доступна SDL. На нативном Wayland клиент не знает
+    # свою позицию, поэтому там остаётся только путь через Hyprland.
+    if pygame.display.get_driver() != 'wayland' and _window is not None:
+        try:
+            position = _window.position
+            size = pygame.display.get_window_size()
+            return (float(position[0]), float(position[1]),
+                    float(size[0]), float(size[1]))
+        except pygame.error:
+            return None
+    return None
+
+
+def shift_world(dx, dy):
+    """Сдвигает игровые объекты так, чтобы они остались на месте на экране."""
+    if not dx and not dy:
+        return
+    objects = []
+    if player is not None:
+        objects.append(player)
+        objects.extend(player.bullets)
+    objects.extend(enemies)
+    objects.extend(enemy_bullets)
+    objects.extend(points)
+    for obj in objects:
+        obj.x += dx
+        obj.y += dy
+
+
+def _sync_geometry(shift=True, update_center=False):
+    """Обновляет сохранённую геометрию окна и при необходимости сдвигает мир."""
+    global _last_geom, _window_center
+    geometry = _get_window_geometry()
+    if geometry is None:
+        return
+
+    actual_center = (geometry[0] + geometry[2] / 2.0,
+                     geometry[1] + geometry[3] / 2.0)
+    if _last_geom is not None:
+        old_w, old_h = _last_geom[2:4]
+        new_w, new_h = geometry[2:4]
+        size_changed = (old_w, old_h) != (new_w, new_h)
+        if shift and size_changed:
+            shift_world(_last_geom[0] - geometry[0],
+                        _last_geom[1] - geometry[1])
+        if update_center and size_changed:
+            # Пользователь сам изменил размер — запоминаем новый центр.
+            _window_center = actual_center
+        elif not shift and not size_changed:
+            # Окно передвинули. Субпиксельный сдвиг от округления при
+            # ресайзе игнорируем, иначе центр будет «уползать».
+            if (_window_center is None
+                    or abs(actual_center[0] - _window_center[0]) > 2
+                    or abs(actual_center[1] - _window_center[1]) > 2):
+                _window_center = actual_center
+    _last_geom = geometry
+
+
+def _refresh_geometry_baseline():
+    """Запоминает перемещение окна, но не путает его с изменением размера."""
+    global _last_geom, _window_center
+    if not RESIZE_SUPPORTED:
+        return
+    geometry = _get_window_geometry()
+    if geometry is None:
+        return
+    if _last_geom is not None and geometry[2:4] != _last_geom[2:4]:
+        # Размер уже изменился, а событие VIDEORESIZE ещё не обработано.
+        # Старую геометрию не затираем, иначе объекты не сдвинутся.
+        return
+    actual_center = (geometry[0] + geometry[2] / 2.0,
+                     geometry[1] + geometry[3] / 2.0)
+    if (_window_center is None
+            or abs(actual_center[0] - _window_center[0]) > 2
+            or abs(actual_center[1] - _window_center[1]) > 2):
+        _window_center = actual_center
+    _last_geom = geometry
+
+
+def _initialize_geometry():
+    """Запоминает стартовую геометрию окна и его центр."""
+    global _window_center, _last_geom
+    geometry = _get_window_geometry()
+    if geometry is None:
+        return
+    _last_geom = geometry
+    _window_center = (geometry[0] + geometry[2] / 2.0,
+                      geometry[1] + geometry[3] / 2.0)
+
+
+def _hyprland_resize(width, height):
+    """Меняет размер окна через Hyprland, сохраняя его центр на экране."""
+    global _window_center
+    geometry = _get_window_geometry()
+    if geometry is None:
+        return False
+
+    gx, gy, gw, gh = geometry
+    if _window_center is None:
+        _window_center = (gx + gw / 2.0, gy + gh / 2.0)
+
+    target_x = int(round(_window_center[0] - width / 2.0))
+    target_y = int(round(_window_center[1] - height / 2.0))
+    command = (
+        'eval hl.dispatch(hl.dsp.window.resize({ x = %d, y = %d, '
+        'window = "class:windie" }));'
+        'hl.dispatch(hl.dsp.window.move({ x = %d, y = %d, '
+        'window = "class:windie" }))'
+        % (width, height, target_x, target_y)
+    )
+    if _hyprland_command(command) is None:
+        return False
+
+    # Дождаться, пока SDL применит новый размер к поверхности.
+    deadline = pygame.time.get_ticks() + 100
+    while pygame.time.get_ticks() <= deadline:
+        pygame.event.pump()
+        if pygame.display.get_window_size() == (width, height):
+            return True
+        pygame.time.delay(1)
+    return pygame.display.get_window_size() == (width, height)
+
+
+def update_pressed_keys(events):
+    """Обновляет набор зажатых физических клавиш по событиям pygame."""
+    for event in events:
+        if event.type == pygame.KEYDOWN:
+            pressed_scancodes.add(event.scancode)
+        elif event.type == pygame.KEYUP:
+            pressed_scancodes.discard(event.scancode)
+        elif event.type == pygame.WINDOWFOCUSLOST:
+            # Иначе после Alt+Tab клавиша может «залипнуть».
+            pressed_scancodes.clear()
+
+
+def keys_pressed_this_frame(events):
+    """Клавиши для действий: учитывает и очень короткое нажатие в одном кадре."""
+    keys = set(pressed_scancodes)
+    for event in events:
+        if event.type == pygame.KEYDOWN:
+            keys.add(event.scancode)
+    return keys
 
 
 def get_desktop_size():
@@ -121,17 +351,39 @@ def _sync_window_size(requested):
 
 
 def resize_display(width, height):
-    """Меняет размер окна, не пересоздавая его (Wayland-friendly).
+    """Меняет размер окна, не пересоздавая его.
 
-    SDL2 на Wayland не отправляет xdg_toplevel.set_size для resizable-окон,
-    поэтому на один шаг зажимаем минимальный и максимальный размер: композитор
-    вынужден применить новый размер. Затем ограничения сразу снимаются.
+    На Hyprland размер меняется через IPC: так окно растёт и сжимается
+    вокруг своего центра (во все четыре стороны). Если Hyprland недоступен,
+    используется SDL: на Wayland зажимаем min/max размер, на X11 дополнительно
+    двигаем окно, чтобы сохранить центр.
     """
     global screen
     width = max(1, int(width))
     height = max(1, int(height))
+
+    # Запоминаем геометрию до изменения, чтобы потом сдвинуть объекты.
+    _sync_geometry(shift=False)
+
+    if _hyprland_available() and _hyprland_resize(width, height):
+        current = pygame.display.get_surface()
+        if current is not None:
+            screen = current
+        _sync_geometry(shift=True)
+        return screen
+
     if _window is None:
-        return set_display_size(width, height)
+        screen = set_display_size(width, height)
+        _sync_geometry(shift=True)
+        return screen
+
+    old_size = pygame.display.get_window_size()
+    old_position = None
+    if pygame.display.get_driver() != 'wayland':
+        try:
+            old_position = _window.position
+        except pygame.error:
+            old_position = None
 
     _window.size = (width, height)
     _window.maximum_size = (width, height)
@@ -143,9 +395,19 @@ def resize_display(width, height):
     _window.maximum_size = (MAX_WINDOW_SIZE, MAX_WINDOW_SIZE)
     pygame.event.pump()
 
+    if old_position is not None:
+        # На X11 позицию окна можно менять — сохраняем центр.
+        new_size = pygame.display.get_window_size()
+        _window.position = (
+            int(round(old_position[0] + (old_size[0] - new_size[0]) / 2.0)),
+            int(round(old_position[1] + (old_size[1] - new_size[1]) / 2.0)),
+        )
+        pygame.event.pump()
+
     current = pygame.display.get_surface()
     if current is not None:
         screen = current
+    _sync_geometry(shift=True)
     return screen
 
 
@@ -246,6 +508,10 @@ if RESIZE_SUPPORTED and _SDL2Window is not None:
             _window = _SDL2Window.from_display_module()
     except (pygame.error, AttributeError):
         _window = None
+
+# Запоминаем положение и центр окна: при сжатии объекты должны оставаться
+# на тех же местах экрана.
+_initialize_geometry()
 
 clock = pygame.time.Clock()
 try:
@@ -758,14 +1024,21 @@ class PerksMenu:
         pygame.mouse.set_visible(False)
 
         while menu_active:
+            _refresh_geometry_baseline()
             menu_screen = pygame.display.get_surface()
             if menu_screen is None:  # окно могли закрыть/потерять поверхность
                 menu_screen = set_menu_window()
-            for event in pygame.event.get():
+            events = pygame.event.get()
+            update_pressed_keys(events)
+            resized = False
+            for event in events:
                 if event.type == pygame.QUIT:
                     quit_game()
                 if event.type == pygame.VIDEORESIZE:
                     menu_screen = pygame.display.get_surface()
+                    resized = True
+            if resized:
+                _sync_geometry(shift=True, update_center=True)
 
             mw, mh = menu_screen.get_size()
             menu_screen.fill(BLACK)
@@ -802,13 +1075,13 @@ class PerksMenu:
 
             pygame.display.update()
             clock.tick(15)
-            keys = pygame.key.get_pressed()
-            if keys[pygame.K_SPACE]:
+            keys = keys_pressed_this_frame(events)
+            if pygame.KSCAN_SPACE in keys:
                 last_press_time = pygame.time.get_ticks()
                 if last_press_time - first_press_time > 400:
                     menu_active = False
 
-            if keys[pygame.K_r]:
+            if pygame.KSCAN_R in keys:
                 last_press_time_r = pygame.time.get_ticks()
                 if last_press_time_r - first_press_time_r > 400:
                     first_press_time_r = last_press_time_r
@@ -820,8 +1093,8 @@ class PerksMenu:
                         message = "Недостаточно поинтов для покупки!"
 
             # Обработка покупки перка
-            for key_val, index in zip([pygame.K_1, pygame.K_2, pygame.K_3], range(len(self.options))):
-                if keys[key_val]:
+            for key_val, index in zip([pygame.KSCAN_1, pygame.KSCAN_2, pygame.KSCAN_3], range(len(self.options))):
+                if key_val in keys:
                     selected_perk = self.options[index]
                     if selected_perk.maxed:
                         self.options[index] = self._next_perk(selected_perk)
@@ -872,31 +1145,38 @@ def game_loop():
     perks_menu = PerksMenu()
 
     while True:
-        for event in pygame.event.get():
+        _refresh_geometry_baseline()
+        events = pygame.event.get()
+        update_pressed_keys(events)
+        resized = False
+        for event in events:
             if event.type == pygame.QUIT:
                 quit_game()
             elif event.type == pygame.VIDEORESIZE:
                 # Пользователь изменил размер окна вручную.
                 WINDOW_WIDTH, WINDOW_HEIGHT = event.size
                 screen = pygame.display.get_surface()
+                resized = True
+        if resized:
+            _sync_geometry(shift=True, update_center=True)
         # обработка ввода
         if pygame.mouse.get_pressed()[0]:
             player.shoot()
-        keys = pygame.key.get_pressed()
-        if keys[pygame.K_w]:
+        keys = pressed_scancodes
+        if pygame.KSCAN_W in keys:
             player.move(0, -5)
-        if keys[pygame.K_s]:
+        if pygame.KSCAN_S in keys:
             player.move(0, 5)
-        if keys[pygame.K_a]:
+        if pygame.KSCAN_A in keys:
             player.move(-5, 0)
-        if keys[pygame.K_d]:
+        if pygame.KSCAN_D in keys:
             player.move(5, 0)
-        if keys[pygame.K_SPACE]:
+        if pygame.KSCAN_SPACE in keys:
             last_press_time = pygame.time.get_ticks()
             if last_press_time - first_press_time > 400:
                 perks_menu.run()
                 first_press_time = pygame.time.get_ticks()
-        if keys[pygame.K_ESCAPE]:
+        if pygame.KSCAN_ESCAPE in keys:
             quit_game()
 
         # постепенное усложнение игры
@@ -1036,13 +1316,20 @@ def game_over():
     pygame.mouse.set_visible(True)
 
     while showing_window:
-        for event in pygame.event.get():
+        _refresh_geometry_baseline()
+        events = pygame.event.get()
+        update_pressed_keys(events)
+        resized = False
+        for event in events:
             if event.type == pygame.QUIT:
                 quit_game()
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
+            if event.type == pygame.KEYDOWN and event.scancode == pygame.KSCAN_SPACE:
                 quit_game()
             if event.type == pygame.VIDEORESIZE:
                 screen = pygame.display.get_surface()
+                resized = True
+        if resized:
+            _sync_geometry(shift=True, update_center=True)
 
         # отображение
         current_surface = pygame.display.get_surface()
@@ -1057,8 +1344,8 @@ def game_over():
         screen.blit(score, (width // 2 - score.get_width() // 2, height // 2 + 100))
 
         # обработка ввода
-        keys = pygame.key.get_pressed()
-        if keys[pygame.K_f]:
+        keys = keys_pressed_this_frame(events)
+        if pygame.KSCAN_F in keys:
             game_over_text = font.render("спасибо за респект", True, WHITE)
         pygame.display.update()
         clock.tick(30)
