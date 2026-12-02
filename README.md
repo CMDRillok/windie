@@ -99,6 +99,71 @@ def game_over():
 Работа с репозиториями (Проект был создан на платформе GitHub).
 Работа с текстом (Меню перков и экран окончания игры) 
 
-Необходимые для запуска библиотеки:
-pygame 2.6.0 (SDL 2.28.4, Python 3.9.7)
+## Запуск
+
+### Linux (Wayland / Hyprland)
+
+Проект использует `pygame-ce` — совместимый форк pygame с колёсами под Python 3.14 и поддержкой Wayland.
+
+```bash
+./run.sh
+```
+
+`run.sh` создаст `.venv`, установит зависимости и запустит игру. Вручную:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python main.py
+```
+
+Без venv на Arch Linux можно поставить системный пакет:
+
+```bash
+sudo pacman -S python-pygame
+python3 main.py
+```
+
+Если на нативном Wayland есть проблемы с захватом мыши или изменением размера окна, запустите через XWayland:
+
+```bash
+SDL_VIDEODRIVER=x11 ./run.sh
+```
+
+#### Правила окна Hyprland
+
+Игра выставляет класс окна `windie`. Чтобы окно было плавающим (иначе тайловый менеджер не даст игре менять размер), добавьте в `hyprland.lua`:
+
+```lua
+hl.window_rule({
+    name = "windie",
+    match = { class = "^(windie)$" },
+    float = true,
+    center = true,
+    no_anim = true, -- необязательно: убирает анимацию при сжатии окна
+})
+```
+
+Или в старый `hyprland.conf`:
+
+```ini
+windowrulev2 = float,class:^(windie)$
+windowrulev2 = center,class:^(windie)$
+windowrulev2 = noanim,class:^(windie)$
+```
+
+> Не добавляйте в правило `size 800 600`: статический размер запрещает игре менять окно, и механика сжатия перестанет работать. Без правила игра всё равно запустится, но окно будет фиксированного размера (в stderr появится подсказка).
+
+### Windows
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
+
+Готовый exe лежит в `dist/` в основной ветке; в ветке `linux-hyprland` артефакты сборки в git не хранятся.
+
+**Управление:** WASD — движение, ЛКМ — стрельба, `Space` — меню перков, `1/2/3` — покупка, `R` — сменить перки, `Esc` — выход.
+
+Необходимые для запуска библиотеки: `pygame-ce 2.5.8` (импортируется как `pygame`).
 

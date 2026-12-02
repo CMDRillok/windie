@@ -1,8 +1,26 @@
-import os
-import pygame
-import random
 import math
-import pyautogui
+import os
+import random
+import sys
+import warnings
+
+# Переменные SDL нужно выставить ДО импорта pygame: pygame при импорте
+# подставляет SDL_VIDEO_X11_WMCLASS из имени скрипта.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, 'data')
+
+os.environ.setdefault('SDL_VIDEO_WAYLAND_WMCLASS', 'windie')
+os.environ.setdefault('SDL_VIDEO_X11_WMCLASS', 'windie')
+os.environ.setdefault('SDL_VIDEO_WINDOW_POS', '20,50')
+if os.environ.get('WAYLAND_DISPLAY') and 'SDL_VIDEODRIVER' not in os.environ:
+    os.environ['SDL_VIDEODRIVER'] = 'wayland'
+
+import pygame  # noqa: E402  (импорт после настройки окружения SDL)
+
+try:
+    from pygame._sdl2.video import Window as _SDL2Window
+except (ImportError, AttributeError):  # на случай сборки без _sdl2
+    _SDL2Window = None
 
 
 # константы
@@ -12,10 +30,11 @@ enemy_bullets = []
 WINDOW_WIDTH = 800
 WINDOW_HEIGHT = 600
 BULLET_SPEED = 10
+ENEMY_BULLET_SPEED = 10
 SHRINK_INTERVAL = 75
 SPAWN_INTERVAL = 6000
-first_random_chose = True
-SHRINK_AMOUNT_false = False
+MIN_SHRINK_INTERVAL = 10
+MIN_SPAWN_INTERVAL = 500
 COUNT_OF_POINTS = 1
 TOTAL_ENEMIES = 0
 
@@ -28,40 +47,238 @@ Chance_to_spawn_a_shooting_enemy = 0.25
 Chance_to_spawn_a_fast_enemy = 0.2
 Chance_to_break_through = 0
 
-# настройка pygame и окна
-os.environ['SDL_VIDEO_WINDOW_POS'] = "20, 50"
-pygame.mixer.pre_init()
-pygame.mixer.init()
-pygame.init()
-font = pygame.font.SysFont('arial', 24)
-screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT), )
-pygame.display.set_caption("Shooting Game")
-clock = pygame.time.Clock()
-pygame.event.set_grab(True)
+MENU_SIZE = (800, 800)
 
-sprite_image_main = pygame.image.load('data/pic/1_rang_enemy.png')
+# Некоторые оконные менеджеры (в том числе Hyprland без правила float)
+# игнорируют запросы на изменение размера окна.
+RESIZE_SUPPORTED = True
+_COMPOSITOR_HINT_SHOWN = False
+# Окно SDL для изменения размера без пересоздания поверхности.
+# pygame.display.set_mode() на Wayland каждый раз заново маппит окно,
+# из-за чего оно мерцает и теряет фокус.
+_window = None
+# Счётчик попыток ресайза, которые композитор проигнорировал.
+_resize_mismatch = 0
+_RESIZE_MISMATCH_LIMIT = 30
+# Верхняя граница для снятия ограничений размера после ресайза.
+MAX_WINDOW_SIZE = 16384
+
+
+def asset_path(*parts):
+    """Путь к файлу в data/ независимо от текущей рабочей директории."""
+    return os.path.join(DATA_DIR, *parts)
+
+
+def load_font(size, bold=False):
+    """Шрифт с поддержкой кириллицы: на Linux Arial обычно отсутствует."""
+    for name in ('notosans', 'dejavusans', 'liberationsans', 'freesans', 'arial'):
+        path = pygame.font.match_font(name, bold=bold)
+        if path:
+            return pygame.font.Font(path, size)
+    return pygame.font.Font(None, size)
+
+
+def get_desktop_size():
+    """Размер рабочего стола без сторонних библиотек (работает и на Wayland)."""
+    sizes = pygame.display.get_desktop_sizes()
+    if sizes:
+        return sizes[0]
+    info = pygame.display.Info()
+    return info.current_w, info.current_h
+
+
+def menu_size():
+    """Размер окна меню, не выходящий за пределы рабочего стола."""
+    return (min(MENU_SIZE[0], DESKTOP_WIDTH - 30),
+            min(MENU_SIZE[1], DESKTOP_HEIGHT - 60))
+
+
+def set_display_size(width, height):
+    width = max(1, int(width))
+    height = max(1, int(height))
+    # pygame-ce сообщает через warnings, если ОС не дала окну запрошенный
+    # размер (тайловый менеджер или правило size в Hyprland).
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        return pygame.display.set_mode((width, height), pygame.RESIZABLE)
+
+
+def _sync_window_size(requested):
+    """Приводит WINDOW_WIDTH/HEIGHT к фактическому размеру поверхности."""
+    global WINDOW_WIDTH, WINDOW_HEIGHT, RESIZE_SUPPORTED, _COMPOSITOR_HINT_SHOWN
+    actual = screen.get_size()
+    if actual != requested:
+        RESIZE_SUPPORTED = False
+        if not _COMPOSITOR_HINT_SHOWN:
+            _COMPOSITOR_HINT_SHOWN = True
+            print(
+                'Windie: оконный менеджер не разрешает менять размер окна. '
+                'Добавьте правило для class "windie" (см. README), иначе '
+                'механика сжатия/расширения окна отключена.',
+                file=sys.stderr,
+            )
+    WINDOW_WIDTH, WINDOW_HEIGHT = actual
+
+
+def resize_display(width, height):
+    """Меняет размер окна, не пересоздавая его (Wayland-friendly).
+
+    SDL2 на Wayland не отправляет xdg_toplevel.set_size для resizable-окон,
+    поэтому на один шаг зажимаем минимальный и максимальный размер: композитор
+    вынужден применить новый размер. Затем ограничения сразу снимаются.
+    """
+    global screen
+    width = max(1, int(width))
+    height = max(1, int(height))
+    if _window is None:
+        return set_display_size(width, height)
+
+    _window.size = (width, height)
+    _window.maximum_size = (width, height)
+    _window.minimum_size = (width, height)
+    # Даём SDL/композитору применить размер к поверхности.
+    pygame.event.pump()
+
+    _window.minimum_size = (1, 1)
+    _window.maximum_size = (MAX_WINDOW_SIZE, MAX_WINDOW_SIZE)
+    pygame.event.pump()
+
+    current = pygame.display.get_surface()
+    if current is not None:
+        screen = current
+    return screen
+
+
+def set_menu_window():
+    """Переключает окно в размер меню (если ОС разрешает менять размер)."""
+    global screen
+    if RESIZE_SUPPORTED:
+        screen = resize_display(*menu_size())
+    return screen
+
+
+def set_game_window_size(width, height):
+    """Меняет размер игрового окна и обновляет общую поверхность screen.
+
+    Если оконный менеджер игнорирует запрос, игра продолжается в фактическом
+    размере окна, а дальнейшие попытки ресайза прекращаются.
+    """
+    global screen, WINDOW_WIDTH, WINDOW_HEIGHT
+    global RESIZE_SUPPORTED, _resize_mismatch, _COMPOSITOR_HINT_SHOWN
+    requested = (max(100, int(width)), max(100, int(height)))
+    if not RESIZE_SUPPORTED:
+        return screen
+
+    screen = resize_display(*requested)
+    actual = screen.get_size()
+
+    if actual != requested:
+        # На Wayland размер применяется не мгновенно, поэтому отключаем
+        # механику только после нескольких подряд неудачных попыток.
+        _resize_mismatch += 1
+        if _resize_mismatch >= _RESIZE_MISMATCH_LIMIT:
+            RESIZE_SUPPORTED = False
+            if not _COMPOSITOR_HINT_SHOWN:
+                _COMPOSITOR_HINT_SHOWN = True
+                print(
+                    'Windie: оконный менеджер не разрешает менять размер окна. '
+                    'Добавьте правило для class "windie" (см. README), иначе '
+                    'механика сжатия/расширения окна отключена.',
+                    file=sys.stderr,
+                )
+    else:
+        _resize_mismatch = 0
+
+    # Ориентируемся на фактический размер, а не на запрошенный.
+    WINDOW_WIDTH, WINDOW_HEIGHT = actual
+    return screen
+
+
+def quit_game():
+    """Корректное завершение: вернуть курсор, отпустить захват и закрыть pygame."""
+    try:
+        pygame.event.set_grab(False)
+        pygame.mouse.set_visible(True)
+    except pygame.error:
+        pass
+    pygame.quit()
+    sys.exit(0)
+
+
+def play_music(path, volume=0.5):
+    """Запуск музыки; без звукового сервера игра продолжает работать."""
+    try:
+        pygame.mixer.music.load(path)
+        pygame.mixer.music.set_volume(volume)
+        pygame.mixer.music.play(loops=-1)
+    except pygame.error:
+        pass
+
+
+# настройка pygame и окна
+try:
+    pygame.mixer.pre_init()
+    pygame.mixer.init()
+except pygame.error:
+    pass
+pygame.init()
+pygame.display.set_caption("Windie")
+
+font = load_font(24)
+try:
+    screen = set_display_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+except pygame.error:
+    # Нативный Wayland недоступен — откатываемся на XWayland.
+    if os.environ.get('SDL_VIDEODRIVER') == 'wayland':
+        os.environ['SDL_VIDEODRIVER'] = 'x11'
+        pygame.display.quit()
+        pygame.display.init()
+        screen = set_display_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    else:
+        raise
+# Оконный менеджер мог сам выбрать размер окна (например, Hyprland tile-ит его).
+_sync_window_size((WINDOW_WIDTH, WINDOW_HEIGHT))
+
+if RESIZE_SUPPORTED and _SDL2Window is not None:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            _window = _SDL2Window.from_display_module()
+    except (pygame.error, AttributeError):
+        _window = None
+
+clock = pygame.time.Clock()
+try:
+    pygame.event.set_grab(True)
+except pygame.error:
+    pass
+
+DESKTOP_WIDTH, DESKTOP_HEIGHT = get_desktop_size()
+
+sprite_image_main = pygame.image.load(asset_path('pic', '1_rang_enemy.png'))
 sprite_image_main = pygame.transform.scale(sprite_image_main, (50, 50))
-sprite_image_shoot = pygame.image.load('data/pic/3_rang_enemy.png')
+sprite_image_shoot = pygame.image.load(asset_path('pic', '3_rang_enemy.png'))
 sprite_image_shoot = pygame.transform.scale(sprite_image_shoot, (50, 50))
-sprite_image_fast = pygame.image.load('data/pic/2_rang_enemy.png')
+sprite_image_fast = pygame.image.load(asset_path('pic', '2_rang_enemy.png'))
 sprite_image_fast = pygame.transform.scale(sprite_image_fast, (50, 50))
-sprite_image_player = pygame.image.load('data/pic/player1.png')
+sprite_image_player = pygame.image.load(asset_path('pic', 'player1.png'))
 sprite_image_player = pygame.transform.scale(sprite_image_player, (50, 50))
-sprite_image_enemy_bullet = pygame.image.load('data/pic/bullet_for_enemy.png')
+sprite_image_enemy_bullet = pygame.image.load(asset_path('pic', 'bullet_for_enemy.png'))
 sprite_image_enemy_bullet = pygame.transform.scale(sprite_image_enemy_bullet, (100, 100))
 
-speed_up_pic = pygame.transform.scale(pygame.image.load('data/pic/bust speed.png'), (200, 300))
-health_up_pic = pygame.transform.scale(pygame.image.load('data/pic/add health.png'), (200, 300))
-max_health_pic = pygame.transform.scale(pygame.image.load('data/pic/max health.png'), (200, 300))
-show_health_bar_pic = pygame.transform.scale(pygame.image.load('data/pic/show heath bar.png'), (200, 300))
-chance_to_spawn_a_shooting_enemy_pic = pygame.transform.scale(pygame.image.load('data/pic/chance shoot.png'),
-                                                              (200, 300))
-shrink_up_pic = pygame.transform.scale(pygame.image.load('data/pic/wall push.png'), (200, 300))
-moment_push_pic = pygame.transform.scale(pygame.image.load('data/pic/moment push.png'), (200, 300))
-damaged_up_pic = pygame.transform.scale(pygame.image.load('data/pic/damage.png'), (200, 300))
-fire_rate_up_pic = pygame.transform.scale(pygame.image.load('data/pic/fire rate.png'), (200, 300))
-shoot_through_pic = pygame.transform.scale(pygame.image.load('data/pic/shot throught.png'), (200, 300))
-kill_all_enemies_pic = pygame.transform.scale(pygame.image.load('data/pic/kill all.png'), (200, 300))
+speed_up_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'bust speed.png')), (200, 300))
+health_up_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'add health.png')), (200, 300))
+max_health_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'max health.png')), (200, 300))
+show_health_bar_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'show heath bar.png')),
+                                             (200, 300))
+chance_to_spawn_a_shooting_enemy_pic = pygame.transform.scale(
+    pygame.image.load(asset_path('pic', 'chance shoot.png')), (200, 300))
+shrink_up_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'wall push.png')), (200, 300))
+moment_push_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'moment push.png')), (200, 300))
+damaged_up_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'damage.png')), (200, 300))
+fire_rate_up_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'fire rate.png')), (200, 300))
+shoot_through_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'shot throught.png')), (200, 300))
+kill_all_enemies_pic = pygame.transform.scale(pygame.image.load(asset_path('pic', 'kill all.png')), (200, 300))
 
 
 class Player:
@@ -87,18 +304,17 @@ class Player:
         if self.show_health_bar:
             bar_width = 200
             bar_height = 20
-            health_ratio = self.health / self.max_health  # Используем max_health
+            health_ratio = max(0.0, min(1.0, self.health / self.max_health))
             current_width = int(bar_width * health_ratio)
             pygame.draw.rect(screen, HEALTH_BAR_COLOR, (10, 10, current_width, bar_height))
             pygame.draw.rect(screen, WHITE, (10, 10, bar_width, bar_height), 2)
 
     def draw(self, counter_text, counter_x, counter_y):
         """Отрисовка персонажа на холсте."""
-        if self.invulnerable_time > 0:
-            # Мигаем игрока, когда он бессмертен
-            if (pygame.time.get_ticks() // 100) % 2 == 0:
-                return  # Не отрисовываем игрока
-        screen.blit(sprite_image_player, (self.x - self.radius, self.y - self.radius))
+        # Мигаем только спрайтом игрока; пули и счётчик должны оставаться видимыми.
+        blink = self.invulnerable_time > 0 and (pygame.time.get_ticks() // 100) % 2 == 0
+        if not blink:
+            screen.blit(sprite_image_player, (self.x - self.radius, self.y - self.radius))
         screen.blit(counter_text, (counter_x, counter_y))
         for bullet in self.bullets:
             bullet.draw()
@@ -124,32 +340,31 @@ class Player:
 
     def update_bullets(self):
         """Обработка соприкосновения пули с границей экрана."""
-        global WINDOW_WIDTH, WINDOW_HEIGHT, screen
-        for bullet in self.bullets:
+        for bullet in self.bullets[:]:
             bullet.update()
             if bullet.is_outside_screen():
                 self.bullets.remove(bullet)
-                screen_width, screen_height = pyautogui.size()
+                if not RESIZE_SUPPORTED:
+                    # Оконный менеджер не даёт менять размер — просто убираем пулю.
+                    continue
+                new_width = WINDOW_WIDTH
+                new_height = WINDOW_HEIGHT
 
                 # Расширение окна вправо
                 if bullet.x >= WINDOW_WIDTH:
-                    if WINDOW_WIDTH + self.SHRINK_AMOUNT < screen_width - 30:
-                        WINDOW_WIDTH += self.SHRINK_AMOUNT
-                    else:
-                        WINDOW_WIDTH = screen_width - 30
+                    new_width = min(WINDOW_WIDTH + self.SHRINK_AMOUNT, DESKTOP_WIDTH - 30)
 
                 # Расширение окна вниз
                 elif bullet.y >= WINDOW_HEIGHT:
-                    if WINDOW_HEIGHT + self.SHRINK_AMOUNT < screen_height - 60:
-                        WINDOW_HEIGHT += self.SHRINK_AMOUNT
-                    else:
-                        WINDOW_HEIGHT = screen_height - 60
-                screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+                    new_height = min(WINDOW_HEIGHT + self.SHRINK_AMOUNT, DESKTOP_HEIGHT - 60)
+
+                if new_width != WINDOW_WIDTH or new_height != WINDOW_HEIGHT:
+                    set_game_window_size(new_width, new_height)
 
     def take_damage(self, amount):
         """Уменьшение здоровья игрока при получении урона от врага"""
         if self.invulnerable_time <= 0:  # Проверка на бессмертие
-            self.health -= amount
+            self.health = max(0, self.health - amount)
             if self.health <= 0:
                 game_over()
             self.invulnerable_time = self.invulnerable_duration  # Установка времени бессмертия
@@ -163,12 +378,13 @@ class Player:
 class Bullet:
     """пуля игрока"""
 
-    def __init__(self, x, y):
+    def __init__(self, x, y, speed=None):
         self.x = x
         self.y = y
         self.radius = 5
+        self.speed = BULLET_SPEED if speed is None else speed
         self.dx = 0
-        self.dy = -BULLET_SPEED
+        self.dy = -self.speed
 
     def draw(self):
         """Отрисовка пули на холсте."""
@@ -183,20 +399,22 @@ class Bullet:
         """Проверка, вышла ли пуля за границы экрана."""
         return self.x < 0 or self.x > WINDOW_WIDTH or self.y < 0 or self.y > WINDOW_HEIGHT
 
-    def set_velocity_towards_cursor(self, cursor_x, cursor_y):
+    def set_velocity_towards_cursor(self, cursor_x, cursor_y, speed=None):
         """расчёт направления движения пули"""
+        speed = self.speed if speed is None else speed
         dx = cursor_x - self.x
         dy = cursor_y - self.y
         angle = math.atan2(dy, dx)
-        self.dx = math.cos(angle) * BULLET_SPEED
-        self.dy = math.sin(angle) * BULLET_SPEED
+        self.dx = math.cos(angle) * speed
+        self.dy = math.sin(angle) * speed
 
 
 class EnemyBullet(Bullet):
     """специальная пуля для врага."""
 
     def __init__(self, x, y):
-        super().__init__(x, y)
+        # Скорость вражеских пуль не должна зависеть от перка игрока.
+        super().__init__(x, y, speed=ENEMY_BULLET_SPEED)
 
     def draw(self):
         """Отрисовка пули на холсте."""
@@ -212,10 +430,11 @@ class Enemy:
         self.y = y
         self.radius = 20
         self.health = health
+        self.max_health = health
         self.mass = (health // 2) + (health % 2)
         self.speed = 2  # Скорость обычного врага
 
-    def draw(self, enemy):
+    def draw(self):
         """отрисовка"""
         screen.blit(sprite_image_main, (self.x - 25, self.y - 25))
         self.draw_health_bar()
@@ -225,7 +444,7 @@ class Enemy:
         if player.show_health_bar:
             bar_width = 40
             bar_height = 5
-            health_ratio = self.health / self.mass
+            health_ratio = max(0.0, min(1.0, self.health / self.max_health))
             current_width = int(bar_width * health_ratio)
             bar_x = self.x - bar_width // 2
             bar_y = self.y - self.radius - 10
@@ -302,7 +521,7 @@ class ShootingEnemy(Enemy):
 
         self.shoot()
 
-    def draw(self, enemy):
+    def draw(self):
         """отрисовка"""
         screen.blit(sprite_image_shoot, (self.x - 25, self.y - 25))
         self.draw_health_bar()
@@ -341,7 +560,7 @@ class FastEnemy(Enemy):
                 self.ticks = 0
         self.ticks += 1
 
-    def draw(self, enemy):
+    def draw(self):
         """отрисовка"""
         screen.blit(sprite_image_fast, (self.x - 25, self.y - 25))
         self.draw_health_bar()
@@ -394,11 +613,13 @@ class Perk:
         self.cost = base_cost  # текущая стоимость
         self.effect = effect
         self.purchased = 0
-        self.player = Player
+        self.maxed = False  # True, когда перк больше не нужно предлагать
         self.picture = pic
 
     def purchase(self):
         """Применяет эффект перка, увеличивает счётчик покупок и пересчитывает стоимость."""
+        if self.maxed:
+            return
         self.effect()
         self.purchased += 1
         self.cost = int(self.base_cost * (1.5 ** self.purchased))  # цена увеличивается в 1,5 раза после покупки перка
@@ -424,13 +645,17 @@ def chance_to_spawn_a_shooting_enemy():
 
 
 def reset_win_scale():
+    # Размер применяется после закрытия меню, чтобы не ломать его отрисовку.
     global WINDOW_WIDTH, WINDOW_HEIGHT
-    WINDOW_WIDTH += 500
-    WINDOW_HEIGHT += 500
+    if not RESIZE_SUPPORTED:
+        return
+    WINDOW_WIDTH = max(100, min(WINDOW_WIDTH + 500, DESKTOP_WIDTH - 30))
+    WINDOW_HEIGHT = max(100, min(WINDOW_HEIGHT + 500, DESKTOP_HEIGHT - 60))
 
 
 def kill_all_enemies():
     enemies.clear()
+    enemy_bullets.clear()
 
 
 def bust_speed():
@@ -439,11 +664,7 @@ def bust_speed():
 
 
 def bust_shrink_amount():
-    if player.SHRINK_AMOUNT < 200:
-        player.SHRINK_AMOUNT += 5
-    else:
-        global SHRINK_AMOUNT_false
-        SHRINK_AMOUNT_false = True
+    player.SHRINK_AMOUNT = min(200, player.SHRINK_AMOUNT + 5)
 
 
 def bust_damage():
@@ -451,10 +672,7 @@ def bust_damage():
 
 
 def bust_shoot_cooldown():
-    if player.shoot_cooldown > 100:
-        player.shoot_cooldown -= 20
-    else:
-        perks.remove(Perk("Частота выстрелов", 15, bust_shoot_cooldown, fire_rate_up_pic))
+    player.shoot_cooldown = max(100, player.shoot_cooldown - 20)
 
 
 def chance_to_break_through():
@@ -477,57 +695,111 @@ perks = [
     Perk("Убить всех врагов", 50, kill_all_enemies, kill_all_enemies_pic)]
 
 
+if not RESIZE_SUPPORTED:
+    # Без правила Hyprland окно нельзя ни сжать, ни расширить — эти перки
+    # не смогут сработать, поэтому не предлагаем их игроку.
+    for _perk in perks:
+        if _perk.name in ("Сдвиг окна", "Увеличить окно"):
+            _perk.maxed = True
+    del _perk
+
+
+def available_perks():
+    """Перки, которые ещё можно предлагать игроку."""
+    resize_perks = ("Сдвиг окна", "Увеличить окно")
+    return [
+        p for p in perks
+        if not p.maxed and (RESIZE_SUPPORTED or p.name not in resize_perks)
+    ]
+
+
+def pick_random_perks(count=3):
+    pool = available_perks()
+    if not pool:
+        return []
+    return random.sample(pool, min(count, len(pool)))
+
+
 class PerksMenu:
     """Меню перков. При запуске случайным образом предлагается 3 перка.
     Каждый перк имеет свою стоимость, и при повторной покупке его цена увеличивается."""
 
     def __init__(self):
-        global first_random_chose
-        self.screen = screen
         self.font = font
-        self.font_perks = pygame.font.SysFont('arial', 16)
-        # Случайным образом выбираем 3 различных перка из общего списка
-        self.options = random.sample(perks, 3)
+        self.font_perks = load_font(16)
+        # Случайным образом выбираем 3 различных перка из доступных
+        self.options = pick_random_perks(3)
+
+    def _mark_maxed(self, perk):
+        """Помечает перк, который больше нельзя улучшать."""
+        if perk.name == "Полоска здоровья":
+            perk.maxed = True
+        elif perk.name == "Сдвиг окна" and player.SHRINK_AMOUNT >= 200:
+            perk.maxed = True
+        elif perk.name == "Частота выстрелов" and player.shoot_cooldown <= 100:
+            perk.maxed = True
+
+    def _next_perk(self, current):
+        pool = available_perks()
+        if not pool:
+            return current
+        return random.choice(pool)
 
     def run(self):
-        global COUNT_OF_POINTS, perks
+        global COUNT_OF_POINTS
         menu_active = True
         message = ""  # на случай если поинтов не хватит
         first_press_time = pygame.time.get_ticks()
         first_press_time_r = pygame.time.get_ticks()
-        pygame.display.set_mode((800, 800), pygame.RESIZABLE)
+        set_menu_window()
         crosshair_image = pygame.Surface((20, 20), pygame.SRCALPHA)
         pygame.draw.line(crosshair_image, WHITE, (10, 0), (10, 20), 2)
         pygame.draw.line(crosshair_image, WHITE, (0, 10), (20, 10), 2)
         pygame.mouse.set_visible(False)
 
         while menu_active:
+            menu_screen = pygame.display.get_surface()
+            if menu_screen is None:  # окно могли закрыть/потерять поверхность
+                menu_screen = set_menu_window()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
-                    pygame.quit()
-                    quit()
+                    quit_game()
+                if event.type == pygame.VIDEORESIZE:
+                    menu_screen = pygame.display.get_surface()
 
-            self.screen.fill(BLACK)
-            pygame.display.set_mode((800, 800), pygame.RESIZABLE)
+            mw, mh = menu_screen.get_size()
+            menu_screen.fill(BLACK)
             # Заголовок меню и инструкция
             title_text = self.font.render("Меню перков", True, WHITE)
-            self.screen.blit(title_text, (800 // 2 - title_text.get_width() // 2, 800 // 2 - 350))
+            menu_screen.blit(title_text, (mw // 2 - title_text.get_width() // 2, 20))
             back_text = self.font.render("Нажмите [пробел] для выхода", True, WHITE)
-            self.screen.blit(back_text, (800 // 2 - back_text.get_width() // 2, 800 // 2 + 375))
+            menu_screen.blit(back_text, (mw // 2 - back_text.get_width() // 2, mh - 40))
             restock_text = self.font.render("Нажмите [r], чтобы сменить перки (10)", True, WHITE)
-            self.screen.blit(restock_text, (800 // 2 - restock_text.get_width() // 2, 800 // 2 + 350))
+            menu_screen.blit(restock_text, (mw // 2 - restock_text.get_width() // 2, mh - 70))
 
-            for i, perk in enumerate(self.options):  # Отображаем варианты перков
+            # Раскладываем перки по колонкам, не выходя за границы окна
+            pic_y = max(70, mh // 2 - 300)
+            count = max(1, len(self.options))
+            slot_w = mw // count
+            for i, perk in enumerate(self.options):
+                picture = perk.picture
+                pic_x = slot_w * i + (slot_w - picture.get_width()) // 2
+                menu_screen.blit(picture, (pic_x, pic_y))
                 option_text = self.font_perks.render(f"{i + 1}. {perk.name} - {perk.cost}", True, WHITE)
-                self.screen.blit(option_text,
-                                 (800 // 2 - perk.picture.get_width() // 2 + 200 * (i - 1), 400))
-                self.screen.blit(perk.picture,
-                                 (800 // 2 - perk.picture.get_width() // 2 + 200 * (i - 1), 100))
+                text_x = slot_w * i + (slot_w - option_text.get_width()) // 2
+                menu_screen.blit(option_text, (text_x, pic_y + picture.get_height() + 10))
 
             # Вывод сообщения
             if message:
                 msg_text = self.font.render(message, True, RED)
-                self.screen.blit(msg_text, (800 // 2 - msg_text.get_width() // 2, 800 // 2 + 250))
+                menu_screen.blit(msg_text, (mw // 2 - msg_text.get_width() // 2, pic_y + 350))
+
+            # Прицел вместо системного курсора
+            cursor_x, cursor_y = pygame.mouse.get_pos()
+            cursor_x = max(0, min(cursor_x, mw))
+            cursor_y = max(0, min(cursor_y, mh))
+            menu_screen.blit(crosshair_image, (cursor_x - 10, cursor_y - 10))
+
             pygame.display.update()
             clock.tick(15)
             keys = pygame.key.get_pressed()
@@ -539,28 +811,34 @@ class PerksMenu:
             if keys[pygame.K_r]:
                 last_press_time_r = pygame.time.get_ticks()
                 if last_press_time_r - first_press_time_r > 400:
-                    first_press_time_r = pygame.time.get_ticks()
+                    first_press_time_r = last_press_time_r
                     if COUNT_OF_POINTS >= 10:
                         COUNT_OF_POINTS -= 10
-                        self.options = random.sample(perks, 3)
+                        self.options = pick_random_perks(3)
+                        message = ""
                     else:
                         message = "Недостаточно поинтов для покупки!"
 
             # Обработка покупки перка
-            for key_val, index in zip([pygame.K_1, pygame.K_2, pygame.K_3], range(3)):
+            for key_val, index in zip([pygame.K_1, pygame.K_2, pygame.K_3], range(len(self.options))):
                 if keys[key_val]:
                     selected_perk = self.options[index]
-                    if COUNT_OF_POINTS >= selected_perk.cost:
+                    if selected_perk.maxed:
+                        self.options[index] = self._next_perk(selected_perk)
+                        message = ""
+                    elif COUNT_OF_POINTS >= selected_perk.cost:
                         COUNT_OF_POINTS -= selected_perk.cost
                         selected_perk.purchase()
-                        if (selected_perk.name == "Полоска здоровья" or
-                                (selected_perk.name == "Сдвиг окна" and SHRINK_AMOUNT_false)):
-                            perks = list(filter(lambda p: p.name != "Полоска здоровья", perks))
-                        new_perk = random.choice(perks)
-                        self.options[index] = new_perk
+                        self._mark_maxed(selected_perk)
+                        self.options[index] = self._next_perk(selected_perk)
+                        message = ""
                     else:
                         message = "Недостаточно поинтов для покупки!"
                     pygame.time.delay(300)
+
+        # Возвращаем игровое окно после меню
+        set_game_window_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+        pygame.mouse.set_visible(False)
 
 
 def game_loop():
@@ -581,26 +859,26 @@ def game_loop():
     pygame.mouse.set_visible(False)
 
     # музыка в игре
-    list_of_music = ['data/music/01. Windowkiller.mp3',
-                     'data/music/02. Windowframe.mp3',
-                     'data/music/Nitro_Fun_-_Cheat_Codes_VIP_64603577.mp3',
-                     'data/music/Le_Castle_Vania_-_Infinite_Ammo_64572038.mp3',
-                     'data/music/Styline_Tommie_Sunshine_-_BLACKOUT_Original_Mix_Original_Mix_66664034.mp3',
-                     'data/music/PRXSXNT_FXTURE_KXRAIN_-_CRUEL_78404168.mp3',
-                     'data/music/03. Windowchill.mp3'
+    list_of_music = [asset_path('music', '01. Windowkiller.mp3'),
+                     asset_path('music', '02. Windowframe.mp3'),
+                     asset_path('music', 'Nitro_Fun_-_Cheat_Codes_VIP_64603577.mp3'),
+                     asset_path('music', 'Le_Castle_Vania_-_Infinite_Ammo_64572038.mp3'),
+                     asset_path('music', 'Styline_Tommie_Sunshine_-_BLACKOUT_Original_Mix_Original_Mix_66664034.mp3'),
+                     asset_path('music', 'PRXSXNT_FXTURE_KXRAIN_-_CRUEL_78404168.mp3'),
+                     asset_path('music', '03. Windowchill.mp3')
                      ]
-    rand_misic = random.choice(list_of_music)
-    pygame.mixer.music.load(rand_misic)
-    pygame.mixer.music.set_volume(0.5)
-    pygame.mixer.music.play(loops = -1)
+    play_music(random.choice(list_of_music), volume=0.5)
     first_press_time = pygame.time.get_ticks()
     perks_menu = PerksMenu()
 
     while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                pygame.quit()
-                quit()
+                quit_game()
+            elif event.type == pygame.VIDEORESIZE:
+                # Пользователь изменил размер окна вручную.
+                WINDOW_WIDTH, WINDOW_HEIGHT = event.size
+                screen = pygame.display.get_surface()
         # обработка ввода
         if pygame.mouse.get_pressed()[0]:
             player.shoot()
@@ -619,36 +897,34 @@ def game_loop():
                 perks_menu.run()
                 first_press_time = pygame.time.get_ticks()
         if keys[pygame.K_ESCAPE]:
-            exit()
+            quit_game()
 
         # постепенное усложнение игры
-        if TOTAL_ENEMIES % 10 == 0:
-            if TOTAL_ENEMIES != 0:
-                if first_one:
-                    SHRINK_INTERVAL -= 5
-                    SPAWN_INTERVAL -= 100
-                    first_one = False
+        if TOTAL_ENEMIES > 0 and TOTAL_ENEMIES % 10 == 0 and first_one:
+            SHRINK_INTERVAL = max(MIN_SHRINK_INTERVAL, SHRINK_INTERVAL - 5)
+            SPAWN_INTERVAL = max(MIN_SPAWN_INTERVAL, SPAWN_INTERVAL - 100)
+            first_one = False
         if TOTAL_ENEMIES == 1:
             SHRINK_INTERVAL = 75
-        elif TOTAL_ENEMIES == 0:
-            SHRINK_INTERVAL -= 5
-
-        screen.fill(BLACK)
 
         # Уменьшение экрана
         current_time = pygame.time.get_ticks()
-        if current_time - last_shrink_time >= SHRINK_INTERVAL:
+        if RESIZE_SUPPORTED and current_time - last_shrink_time >= SHRINK_INTERVAL:
             last_shrink_time = current_time
             if WINDOW_WIDTH > 100 and WINDOW_HEIGHT > 100:
-                WINDOW_WIDTH -= 1
-                WINDOW_HEIGHT -= 1
-                screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.RESIZABLE)
-                player.x = min(player.x, WINDOW_WIDTH)
-                player.y = min(player.y, WINDOW_HEIGHT)
+                set_game_window_size(WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1)
+                player.x = max(player.radius, min(player.x, WINDOW_WIDTH - player.radius))
+                player.y = max(player.radius, min(player.y, WINDOW_HEIGHT - player.radius))
 
         # обновление состояний
         player.update_bullets()
         player.update()
+
+        # поверхность могла измениться после ресайза окна
+        current_surface = pygame.display.get_surface()
+        if current_surface is not None:
+            screen = current_surface
+        screen.fill(BLACK)
 
         # счётчик поинтов
         counter_text = font.render(f"{COUNT_OF_POINTS}", True, (128, 0, 128))
@@ -674,7 +950,7 @@ def game_loop():
                     else:
                         enemy.health -= player.damage
                         break
-            enemy.draw(enemy)
+            enemy.draw()
 
             enemy.update()  # Обновляем врагов, чтобы они двигались к игроку
             if enemy.is_colliding_with_player():
@@ -685,10 +961,12 @@ def game_loop():
             bullet.update()
             if bullet.is_outside_screen():
                 enemy_bullets.remove(bullet)
+                continue
             if (player.x + player.radius > bullet.x > player.x - player.radius
                     and player.y + player.radius > bullet.y > player.y - player.radius):
                 player.take_damage(5)
                 enemy_bullets.remove(bullet)
+                continue
             bullet.draw()
 
         # обработка подбора поинта
@@ -743,35 +1021,48 @@ def spawn_enemy():
 
 def game_over():
     # наполнение окна окончания игры
+    global screen
     showing_window = True
     game_over_text = font.render("игра окончена", True, WHITE)
     press_f_to_respect = font.render("Нажмите [пробел] для завершения", True, WHITE)
     score = font.render(f"Ваш счёт: {TOTAL_ENEMIES * pygame.time.get_ticks() // 10000}", True, WHITE)
-    pygame.mixer_music.stop()
-    pygame.mixer.music.load('data/music/mixkit-game-level-music-689.wav')
-    pygame.mixer.music.play(loops = -1)
-    screen = pygame.display.set_mode((800, 800), pygame.RESIZABLE)
+    try:
+        pygame.mixer.music.stop()
+    except pygame.error:
+        pass
+    play_music(asset_path('music', 'mixkit-game-level-music-689.wav'))
+    set_menu_window()
+    screen = pygame.display.get_surface()
+    pygame.mouse.set_visible(True)
 
     while showing_window:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                pygame.quit()
-                quit()
+                quit_game()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
+                quit_game()
+            if event.type == pygame.VIDEORESIZE:
+                screen = pygame.display.get_surface()
 
         # отображение
+        current_surface = pygame.display.get_surface()
+        if current_surface is not None:
+            screen = current_surface
+        width, height = screen.get_size()
         screen.fill(BLACK)
-        screen.blit(game_over_text, (800 // 2 - game_over_text.get_width() // 2, 800 // 2 - 50))
-        screen.blit(press_f_to_respect, (800 // 2 - press_f_to_respect.get_width()
-                                         // 2, 800 // 2 + 50))
-        screen.blit(score, (800 // 2 - score.get_width() // 2, 800 // 2 + 100))
+        screen.blit(game_over_text, (width // 2 - game_over_text.get_width() // 2,
+                                     height // 2 - 50))
+        screen.blit(press_f_to_respect, (width // 2 - press_f_to_respect.get_width() // 2,
+                                         height // 2 + 50))
+        screen.blit(score, (width // 2 - score.get_width() // 2, height // 2 + 100))
 
         # обработка ввода
         keys = pygame.key.get_pressed()
-        if keys[pygame.K_SPACE]:
-            exit()
         if keys[pygame.K_f]:
             game_over_text = font.render("спасибо за респект", True, WHITE)
         pygame.display.update()
+        clock.tick(30)
 
 
-game_loop()
+if __name__ == '__main__':
+    game_loop()
